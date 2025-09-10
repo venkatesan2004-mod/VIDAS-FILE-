@@ -1,0 +1,359 @@
+# import os
+# import time
+# import pandas as pd
+# import mysql.connector
+# import logging
+# import json
+# import sys
+
+# # === CONFIG ===
+# FILE_PATH = r"data.csv"
+# DB_CONFIG = {
+#     "host": "192.168.20.160",
+#     "user": "remoteapi",
+#     "password": "kmc@123",
+#     "database": "kmc_05_06_2025_server"
+# }
+# TABLE_NAME = "lis_machineresult"
+# LOG_FILE = r"cmp_log.txt"
+# PROCESSED_FILE = r"processed_rows.json"
+
+# # === SETUP LOGGING ===
+# logging.basicConfig(
+#     level=logging.INFO,
+#     format='%(asctime)s | %(levelname)s | %(message)s',
+#     datefmt='%Y-%m-%d %H:%M:%S',
+#     handlers=[
+#         logging.FileHandler(LOG_FILE, encoding='utf-8'),
+#         logging.StreamHandler(sys.stdout)
+#     ]
+# )
+
+# def log(msg, level="info"):
+#     """Safe logging with emojis/unicode."""
+#     try:
+#         if level == "info":
+#             logging.info(msg)
+#         elif level == "warning":
+#             logging.warning(msg)
+#         elif level == "error":
+#             logging.error(msg)
+#     except UnicodeEncodeError:
+#         safe_msg = msg.encode("utf-8", errors="replace").decode("utf-8")
+#         if level == "info":
+#             logging.info(safe_msg)
+#         elif level == "warning":
+#             logging.warning(safe_msg)
+#         elif level == "error":
+#             logging.error(safe_msg)
+
+# # === DATABASE CONNECTION ===
+# def connect_db():
+#     log("🔌 Connecting to database...")
+#     conn = mysql.connector.connect(
+#         host=DB_CONFIG["host"],
+#         user=DB_CONFIG["user"],
+#         password=DB_CONFIG["password"],
+#         database=DB_CONFIG["database"],
+#         auth_plugin="mysql_native_password"
+#     )
+#     log("✅ Database connection established")
+#     return conn
+
+# # === LOAD/STORE PROCESSED ROWS ===
+# def load_processed():
+#     if os.path.exists(PROCESSED_FILE):
+#         with open(PROCESSED_FILE, "r", encoding="utf-8") as f:
+#             data = set(json.load(f))
+#             log(f"📦 Loaded {len(data)} previously processed rows")
+#             return data
+#     return set()
+
+# def save_processed(processed_rows):
+#     with open(PROCESSED_FILE, "w", encoding="utf-8") as f:
+#         json.dump(list(processed_rows), f, ensure_ascii=False, indent=2)
+#     log(f"💾 Saved {len(processed_rows)} processed rows")
+
+# # === CLEAN CSV VALUE ===
+# def clean(val):
+#     if pd.isna(val):
+#         return ""
+#     val = str(val).strip()
+#     val = val.replace("\n", " ").replace("\r", " ")
+#     return val
+
+# # === INSERT ROW INTO DB ===
+# def insert_result(row):
+#     try:
+#         conn = connect_db()
+#         cursor = conn.cursor()
+
+#         # Extract and clean CSV fields
+#         patient_name = clean(row.get("Name"))
+#         sample = clean(row.get("Sample"))
+#         assay = clean(row.get("Assay"))
+#         result = clean(row.get("Result"))
+#         unit = clean(row.get("Unit"))
+#         status = clean(row.get("Status"))
+#         test_date = clean(row.get("Date"))
+#         technician = clean(row.get("Technician"))
+#         machid = clean(row.get("Software version") or "VIDAS")
+
+#         log(f"🔹 Preparing row: Sample={sample}, Assay={assay}, Result={result}, MachineID={machid}")
+
+#         # Skip rows missing critical data
+#         if not sample or not assay or not result:
+#             log(f"⚠️ Skipping row missing critical data", "warning")
+#             log(f"   Sample={sample}, Assay={assay}, Result={result}")
+#             return False
+
+#         # Check for duplicates
+#         log("🔎 Checking for duplicates...")
+#         cursor.execute(f"""
+#             SELECT COUNT(*) FROM {TABLE_NAME} 
+#             WHERE LIS_SAMPLENO=%s AND LIS_MACHTESTID=%s AND LIS_MACHRESULTS=%s AND LIS_MACHID=%s
+#         """, (sample, assay, result, machid))
+#         exists = cursor.fetchone()[0]
+
+#         if exists > 0:
+#             log(f"⚠️ Duplicate found, skipping insert: Sample={sample}, Assay={assay}, Result={result}")
+#             cursor.close()
+#             conn.close()
+#             return False
+
+#         # Insert row
+#         log("💾 Inserting row into DB...")
+#         cursor.execute(f"""
+#             INSERT INTO {TABLE_NAME}
+#             (LIS_MACHNAME, LIS_MACHID, LIS_SAMPLENO, LIS_MACHTESTID, LIS_MACHRESULTS, LIS_RPREVIEW)
+#             VALUES (%s, %s, %s, %s, %s, %s)
+#         """, ("VIDAS Analyzer", machid, sample, assay, result, 0))
+#         conn.commit()
+#         log(f"✅ Insert executed and committed: Sample={sample}, Assay={assay}, Result={result}")
+
+#         # Confirm insertion
+#         log("🔍 Confirming insert...")
+#         cursor.execute(f"""
+#             SELECT LIS_SAMPLENO, LIS_MACHTESTID, LIS_MACHRESULTS
+#             FROM {TABLE_NAME}
+#             WHERE LIS_SAMPLENO=%s AND LIS_MACHTESTID=%s AND LIS_MACHRESULTS=%s
+#         """, (sample, assay, result))
+#         inserted = cursor.fetchone()
+#         if inserted:
+#             log(f"🎉 Insert confirmed in DB: Sample={inserted[0]}, Assay={inserted[1]}, Result={inserted[2]}")
+#         else:
+#             log(f"❌ Inserted but NOT found in DB!", "error")
+
+#         cursor.close()
+#         conn.close()
+#         return True
+
+#     except Exception as e:
+#         log(f"❌ Exception during DB insert: {e}", "error")
+#         return False
+
+# # === PROCESS CSV FILE ===
+# def process_csv(file_path, processed_rows):
+#     try:
+#         log(f"📊 Loading CSV: {file_path}")
+#         df = pd.read_csv(file_path)
+#         log(f"📄 CSV loaded with {len(df)} rows")
+#         log(f"🔎 Columns detected: {list(df.columns)}")
+
+#         for idx, row in df.iterrows():
+#             unique_id = str(idx) + "_" + clean(row.get("Sample")) + "_" + clean(row.get("Assay"))
+#             if unique_id not in processed_rows:
+#                 log(f"➡️ Processing row #{idx}")
+#                 success = insert_result(row)
+#                 if success:
+#                     processed_rows.add(unique_id)
+#         save_processed(processed_rows)
+
+#     except Exception as e:
+#         log(f"❌ Error processing CSV: {e}", "error")
+
+# # === MAIN WATCHER LOOP ===
+# def main():
+#     log(f"🔄 Watching for updates in: {FILE_PATH}")
+#     processed_rows = load_processed()
+#     last_mtime = None
+
+#     while True:
+#         try:
+#             if os.path.exists(FILE_PATH):
+#                 mtime = os.path.getmtime(FILE_PATH)
+#                 if last_mtime is None or mtime != last_mtime:
+#                     log("📂 File updated, processing...")
+#                     process_csv(FILE_PATH, processed_rows)
+#                     last_mtime = mtime
+#         except Exception as e:
+#             log(f"❌ Error in watcher loop: {e}", "error")
+
+#         time.sleep(5)  # check every 5 seconds
+
+# if __name__ == "__main__":
+#     main()
+
+import os
+import time
+import pandas as pd
+import pymysql
+import logging
+import json
+import sys
+
+# === CONFIG ===
+FILE_PATH = r"data.csv"
+DB_CONFIG = {
+    "host": "192.168.20.160",
+    "user": "remoteapi",
+    "password": "kmc@123",
+    "database": "kmc_05_06_2025_server"
+}
+TABLE_NAME = "lis_machineresult"
+LOG_FILE = r"cmp_log.txt"
+PROCESSED_FILE = r"processed_rows.json"
+
+# === LOGGING SETUP ===
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s | %(levelname)s | %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S',
+    handlers=[logging.FileHandler(LOG_FILE, encoding='utf-8'),
+              logging.StreamHandler(sys.stdout)]
+)
+
+def log(msg, level="info"):
+    try:
+        if level=="info": logging.info(msg)
+        elif level=="warning": logging.warning(msg)
+        elif level=="error": logging.error(msg)
+    except UnicodeEncodeError:
+        safe_msg = msg.encode("utf-8", errors="replace").decode("utf-8")
+        logging.info(safe_msg)
+
+# === DATABASE CONNECTION ===
+def connect_db():
+    try:
+        log("🔌 Connecting to database...")
+        conn = pymysql.connect(
+            host=DB_CONFIG["host"],
+            user=DB_CONFIG["user"],
+            password=DB_CONFIG["password"],
+            database=DB_CONFIG["database"],
+            connect_timeout=5
+        )
+        log("✅ Database connection established")
+        return conn
+    except Exception as e:
+        log(f"❌ Could not connect to DB: {e}", "error")
+        return None
+
+# === LOAD/STORE PROCESSED ROWS ===
+def load_processed():
+    if os.path.exists(PROCESSED_FILE):
+        with open(PROCESSED_FILE,"r",encoding="utf-8") as f:
+            data = set(json.load(f))
+            log(f"📦 Loaded {len(data)} previously processed rows")
+            return data
+    return set()
+
+def save_processed(processed_rows):
+    with open(PROCESSED_FILE,"w",encoding="utf-8") as f:
+        json.dump(list(processed_rows), f, ensure_ascii=False, indent=2)
+    log(f"💾 Saved {len(processed_rows)} processed rows")
+
+# === CLEAN CSV VALUE ===
+def clean(val):
+    if pd.isna(val): return ""
+    return str(val).strip().replace("\n"," ").replace("\r"," ")
+
+# === INSERT ROW INTO DB ===
+def insert_result(row):
+    conn = connect_db()
+    if conn is None:
+        log("❌ Skipping row: DB connection failed", "error")
+        return False
+    cursor = conn.cursor()
+
+    try:
+        sample = clean(row.get("Sample"))
+        assay = clean(row.get("Assay"))
+        result = clean(row.get("Result"))
+        machid = clean(row.get("Software version") or "VIDAS")[:20]  # adjust 20 to match your DB column length
+
+
+        if not sample or not assay or not result:
+            log(f"⚠️ Skipping row: missing critical data | Sample={sample}, Assay={assay}, Result={result}", "warning")
+            return False
+
+        log(f"🔹 Preparing row: Sample={sample}, Assay={assay}, Result={result}, MachineID={machid}")
+
+        # Check duplicates
+        cursor.execute(f"""
+            SELECT COUNT(*) FROM {TABLE_NAME} 
+            WHERE LIS_SAMPLENO=%s AND LIS_MACHTESTID=%s AND LIS_MACHRESULTS=%s AND LIS_MACHID=%s
+        """, (sample, assay, result, machid))
+        exists = cursor.fetchone()[0]
+        if exists > 0:
+            log(f"⚠️ Duplicate found, skipping insert: Sample={sample}, Assay={assay}, Result={result}")
+            return False
+
+        # Insert row
+        cursor.execute(f"""
+            INSERT INTO {TABLE_NAME} 
+            (LIS_MACHNAME, LIS_MACHID, LIS_SAMPLENO, LIS_MACHTESTID, LIS_MACHRESULTS, LIS_RPREVIEW)
+            VALUES (%s, %s, %s, %s, %s, %s)
+        """, ("VIDAS Analyzer", machid, sample, assay, result, 0))
+        conn.commit()
+        log(f"✅ Inserted row: Sample={sample}, Assay={assay}, Result={result}")
+
+        return True
+
+    except Exception as e:
+        log(f"❌ Exception inserting row: {e}", "error")
+        return False
+
+    finally:
+        cursor.close()
+        conn.close()
+
+# === PROCESS CSV FILE ===
+def process_csv(file_path, processed_rows):
+    try:
+        log(f"📊 Loading CSV: {file_path}")
+        df = pd.read_csv(file_path)
+        log(f"📄 CSV loaded with {len(df)} rows | Columns: {list(df.columns)}")
+
+        for idx, row in df.iterrows():
+            unique_id = str(idx) + "_" + clean(row.get("Sample")) + "_" + clean(row.get("Assay"))
+            if unique_id not in processed_rows:
+                log(f"➡️ Processing row #{idx}")
+                success = insert_result(row)
+                if success:
+                    processed_rows.add(unique_id)
+        save_processed(processed_rows)
+
+    except Exception as e:
+        log(f"❌ Error processing CSV: {e}", "error")
+
+# === MAIN WATCHER LOOP ===
+def main():
+    log(f"🔄 Watching for updates in: {FILE_PATH}")
+    processed_rows = load_processed()
+    last_mtime = None
+
+    while True:
+        try:
+            if os.path.exists(FILE_PATH):
+                mtime = os.path.getmtime(FILE_PATH)
+                if last_mtime is None or mtime != last_mtime:
+                    log("📂 File updated, processing...")
+                    process_csv(FILE_PATH, processed_rows)
+                    last_mtime = mtime
+        except Exception as e:
+            log(f"❌ Watcher loop error: {e}", "error")
+        time.sleep(5)
+
+if __name__ == "__main__":
+    main()
