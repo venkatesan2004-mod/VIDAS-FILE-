@@ -302,7 +302,7 @@ def insert_result(row):
         # Insert row
         cursor.execute(f"""
             INSERT INTO {TABLE_NAME} 
-            (LIS_MACHNAME, LIS_MACHID, LIS_SAMPLENO, LIS_MACHTESTID, LIS_MACHRESULTS, LIS_RPREVIEW)
+            (LIS_MACHNAME, LIS_MACHID, LIS_LABID, LIS_MACHTESTID, LIS_MACHRESULTS, LIS_RPREVIEW)
             VALUES (%s, %s, %s, %s, %s, %s)
         """, ("VIDAS Analyzer", machid, sample, assay, result, 0))
         conn.commit()
